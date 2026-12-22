@@ -1,21 +1,27 @@
 name: Reine watcher
 
+# Each run keeps checking about every 15 min for ~5.5 hours. GitHub skips many
+# scheduled starts, so extra starts simply queue and take over when a run ends.
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 min (GitHub may run it a few minutes late)
-  workflow_dispatch:          # lets you press "Run workflow" to test
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
-concurrency: reine-watch
+concurrency:
+  group: reine-watch
+  cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - uses: actions/setup-python@v5
         with:
@@ -26,15 +32,38 @@ jobs:
           pip install playwright
           python -m playwright install --with-deps chromium
 
-      - name: Check availability
-        run: python reine_watch.py
+      - name: Check availability in a loop
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          TEST: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
-
-      - name: Save state
+          FIRST_TEST: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          PYTHONUNBUFFERED: "1"
         run: |
           git config user.name "reine-bot"
           git config user.email "reine-bot@users.noreply.github.com"
-          git add state.json
-          git diff --cached --quiet || (git commit -m "state update" && git push)
+          export TEST="$FIRST_TEST"
+          crashes=0
+          while true; do
+            if [ "$(date -u +%Y%m%d)" -gt 20270215 ]; then
+              echo "Past the stay dates. Stopping."
+              exit 0
+            fi
+            echo "=== Check at $(date -u) ==="
+            if timeout 600 python reine_watch.py; then
+              crashes=0
+            else
+              crashes=$((crashes + 1))
+              echo "Check crashed ($crashes in a row)"
+              if [ "$crashes" -ge 3 ]; then exit 1; fi
+            fi
+            export TEST=0
+            git add state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "state update"
+              git pull --rebase origin main && git push || echo "Could not save state, will retry"
+            fi
+            if [ "$SECONDS" -ge 19000 ]; then
+              echo "Handing over to the next run."
+              exit 0
+            fi
+            sleep 780
+          done
